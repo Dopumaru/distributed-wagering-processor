@@ -1,0 +1,37 @@
+{
+  "name": "distributed-wagering-processor",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bun run src/main.ts",
+    "migrate": "bun run src/infrastructure/persistence/migrate.ts up",
+    "migrate:down": "bun run src/infrastructure/persistence/migrate.ts down",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test --timeout 120000",
+    "test:unit": "bun test test/unit",
+    "test:integration": "bun test --timeout 120000 test/integration",
+    "test:concurrency": "bun test --timeout 180000 test/concurrency",
+    "test:load": "bun run test/load/load-test.ts"
+  },
+  "dependencies": {
+    "@aws-sdk/client-sqs": "^3",
+    "@mikro-orm/core": "^6.4",
+    "@mikro-orm/migrations": "^6.4",
+    "@mikro-orm/postgresql": "^6.4",
+    "@nestjs/common": "^11",
+    "@nestjs/core": "^11",
+    "@nestjs/platform-express": "^11",
+    "pino": "^9",
+    "prom-client": "^15",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.2",
+    "zod": "^3"
+  },
+  "devDependencies": {
+    "@nestjs/testing": "^11",
+    "@types/bun": "^1.4.5",
+    "@types/express": "^5",
+    "typescript": "^5.6"
+  }
+}

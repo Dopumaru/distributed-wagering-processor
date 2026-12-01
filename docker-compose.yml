@@ -1,0 +1,57 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: wallet
+      POSTGRES_PASSWORD: wallet
+      POSTGRES_DB: wallet
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./docker/postgres-init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wallet"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  localstack:
+    # Versão fixada: imagens mais novas do LocalStack exigem token de autenticação.
+    image: localstack/localstack:3.8.1
+    environment:
+      SERVICES: sqs
+      SQS_ENDPOINT_STRATEGY: path
+    ports:
+      - "4566:4566"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:4566/_localstack/health | grep -q '\"sqs\": \"running\"\\|\"sqs\": \"available\"'"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  migrate:
+    build: .
+    command: ["bun", "run", "src/infrastructure/persistence/migrate.ts", "up"]
+    environment: &app-env
+      DATABASE_URL: postgres://wallet:wallet@postgres:5432/wallet
+      SQS_ENDPOINT: http://localstack:4566
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # Três instâncias idênticas: todas atendem HTTP, consomem o SQS e rodam os workers.
+  app:
+    build: .
+    environment: *app-env
+    ports:
+      - "3000-3002:3000"
+    deploy:
+      replicas: 3
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      localstack:
+        condition: service_healthy
