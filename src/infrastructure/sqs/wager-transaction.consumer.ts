@@ -2,7 +2,7 @@ import type { Message } from '@aws-sdk/client-sqs';
 import { type BeforeApplicationShutdown, Injectable, type OnApplicationBootstrap } from '@nestjs/common';
 import { z } from 'zod';
 import { idempotencyKeySchema, parse, wagerPayloadSchema } from '../../application/commands';
-import { ApplicationError, IdempotencyConflictError, NotFoundError, ValidationError } from '../../application/errors';
+import { IdempotencyConflictError, NotFoundError, ValidationError } from '../../application/errors';
 import { WageringService } from '../../application/wagering.service';
 import { AppConfig } from '../../config';
 import { DomainError } from '../../domain/errors';
@@ -168,7 +168,7 @@ export class WagerTransactionConsumer implements OnApplicationBootstrap, BeforeA
   }
 
   private async deadLetter(message: Message, reason: string, error: unknown): Promise<void> {
-    const detail = error instanceof ApplicationError || error instanceof Error ? error.message : String(error);
+    const detail = error instanceof Error ? error.message : String(error);
     logger.error({ sqsMessageId: message.MessageId, reason, ...errorFields(error) }, 'movendo mensagem para a DLQ');
     await this.sqs.deadLetter(message, reason, detail);
     this.metrics.dlqMessages.inc({ reason });

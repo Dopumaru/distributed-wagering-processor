@@ -133,10 +133,14 @@ function encodeCursor(walletVersion: number): string {
 }
 
 function decodeCursor(cursor: string): number {
+  let version: unknown;
   try {
-    const { v } = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as { v: unknown };
-    if (Number.isSafeInteger(v) && (v as number) >= 0) return v as number;
+    version = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')).v;
   } catch {
+    version = undefined;
   }
-  throw new ValidationError('cursor inválido');
+  if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 0) {
+    throw new ValidationError('cursor inválido');
+  }
+  return version;
 }

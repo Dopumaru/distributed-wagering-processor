@@ -13,11 +13,11 @@ export enum WagerTransactionKind {
 }
 
 export enum WagerTransactionStatus {
-  Pending = 'PENDING', // aceita, ainda não aplicada (só existe em memória, antes da primeira decisão)
-  PendingReference = 'PENDING_REFERENCE', // aguardando a transação referenciada
-  Processed = 'PROCESSED', // aplicada (terminal)
-  Rejected = 'REJECTED', // violação de regra de negócio (terminal)
-  Failed = 'FAILED', // erro permanente de infraestrutura (terminal, auditável)
+  Pending = 'PENDING', // só existe em memória, antes da primeira decisão
+  PendingReference = 'PENDING_REFERENCE',
+  Processed = 'PROCESSED',
+  Rejected = 'REJECTED',
+  Failed = 'FAILED',
 }
 
 export const SUBMITTABLE_KINDS = [
@@ -28,14 +28,11 @@ export const SUBMITTABLE_KINDS = [
   WagerTransactionKind.Rollback,
 ] as const;
 
-const TERMINAL = new Set([
-  WagerTransactionStatus.Processed,
-  WagerTransactionStatus.Rejected,
-  WagerTransactionStatus.Failed,
-]);
+const TERMINAL = [WagerTransactionStatus.Processed, WagerTransactionStatus.Rejected, WagerTransactionStatus.Failed];
+const REVERSALS = [WagerTransactionKind.Refund, WagerTransactionKind.Rollback];
 
 /** Quais tipos cada tipo pode referenciar. Tipos ausentes aqui não podem ter referência. */
-const ALLOWED_REFERENCES: Partial<Record<WagerTransactionKind, readonly WagerTransactionKind[]>> = {
+const ALLOWED_REFERENCES: Partial<Record<WagerTransactionKind, WagerTransactionKind[]>> = {
   [WagerTransactionKind.Win]: [WagerTransactionKind.Bet],
   [WagerTransactionKind.Loss]: [WagerTransactionKind.Bet],
   [WagerTransactionKind.Refund]: [WagerTransactionKind.Bet],
@@ -53,7 +50,7 @@ export type ReferenceCheck =
   | { status: 'wait' }
   | { status: 'invalid'; failureCode: FailureCode };
 
-export interface WagerTransactionState {
+export interface CreateWagerTransactionProps {
   id: string;
   providerId: string;
   externalTransactionId: string;
@@ -68,33 +65,18 @@ export interface WagerTransactionState {
   money: Money;
   referenceExternalTransactionId: string | undefined;
   createdAt: Date;
+}
+
+export interface WagerTransactionState extends CreateWagerTransactionProps {
   status: WagerTransactionStatus;
   referenceTransactionId: string | undefined;
   failureCode: FailureCode | undefined;
-  /** Saldo da wallet observado no momento da decisão; devolvido nos replays idempotentes. */
+  /** Saldo observado no momento da decisão; é o que um replay idempotente devolve. */
   resultBalance: Money | undefined;
   referenceAttempts: number;
   nextAttemptAt: Date | undefined;
   processedAt: Date | undefined;
 }
-
-export type CreateWagerTransactionProps = Pick<
-  WagerTransactionState,
-  | 'id'
-  | 'providerId'
-  | 'externalTransactionId'
-  | 'idempotencyKey'
-  | 'payloadHash'
-  | 'correlationId'
-  | 'walletId'
-  | 'playerId'
-  | 'roundId'
-  | 'gameId'
-  | 'kind'
-  | 'money'
-  | 'referenceExternalTransactionId'
-  | 'createdAt'
->;
 
 /**
  * Transições válidas:
@@ -103,36 +85,70 @@ export type CreateWagerTransactionProps = Pick<
  *   PROCESSED, REJECTED e FAILED são terminais: qualquer transição lança InvalidTransactionStateError.
  */
 export class WagerTransaction {
-  private constructor(
-    readonly id: string,
-    readonly providerId: string,
-    readonly externalTransactionId: string,
-    readonly idempotencyKey: string,
-    readonly payloadHash: string,
-    readonly correlationId: string,
-    readonly walletId: string,
-    readonly playerId: string,
-    readonly roundId: string,
-    readonly gameId: string,
-    readonly kind: WagerTransactionKind,
-    readonly money: Money,
-    readonly referenceExternalTransactionId: string | undefined,
-    readonly createdAt: Date,
-    private _status: WagerTransactionStatus,
-    private _referenceTransactionId: string | undefined,
-    private _failureCode: FailureCode | undefined,
-    private _resultBalance: Money | undefined,
-    private _referenceAttempts: number,
-    private _nextAttemptAt: Date | undefined,
-    private _processedAt: Date | undefined,
-  ) {}
+  readonly id: string;
+  readonly providerId: string;
+  readonly externalTransactionId: string;
+  readonly idempotencyKey: string;
+  readonly payloadHash: string;
+  readonly correlationId: string;
+  readonly walletId: string;
+  readonly playerId: string;
+  readonly roundId: string;
+  readonly gameId: string;
+  readonly kind: WagerTransactionKind;
+  readonly money: Money;
+  readonly referenceExternalTransactionId: string | undefined;
+  readonly createdAt: Date;
+  private state: Pick<
+    WagerTransactionState,
+    'status' | 'referenceTransactionId' | 'failureCode' | 'resultBalance' | 'referenceAttempts' | 'nextAttemptAt' | 'processedAt'
+  >;
+
+  private constructor(s: WagerTransactionState) {
+    this.id = s.id;
+    this.providerId = s.providerId;
+    this.externalTransactionId = s.externalTransactionId;
+    this.idempotencyKey = s.idempotencyKey;
+    this.payloadHash = s.payloadHash;
+    this.correlationId = s.correlationId;
+    this.walletId = s.walletId;
+    this.playerId = s.playerId;
+    this.roundId = s.roundId;
+    this.gameId = s.gameId;
+    this.kind = s.kind;
+    this.money = s.money;
+    this.referenceExternalTransactionId = s.referenceExternalTransactionId;
+    this.createdAt = s.createdAt;
+    this.state = {
+      status: s.status,
+      referenceTransactionId: s.referenceTransactionId,
+      failureCode: s.failureCode,
+      resultBalance: s.resultBalance,
+      referenceAttempts: s.referenceAttempts,
+      nextAttemptAt: s.nextAttemptAt,
+      processedAt: s.processedAt,
+    };
+  }
 
   static create(props: CreateWagerTransactionProps): WagerTransaction {
-    if (!(SUBMITTABLE_KINDS as readonly WagerTransactionKind[]).includes(props.kind)) {
-      throw new InvalidWagerTransactionError(`o tipo ${props.kind} não pode ser enviado`);
+    const { kind, money, externalTransactionId } = props;
+    const reference = props.referenceExternalTransactionId;
+    if (!(SUBMITTABLE_KINDS as readonly WagerTransactionKind[]).includes(kind)) {
+      throw new InvalidWagerTransactionError(`o tipo ${kind} não pode ser enviado`);
     }
-    WagerTransaction.validateShape(props);
-    return WagerTransaction.newPending(props);
+    if (REVERSALS.includes(kind) && !reference) {
+      throw new InvalidWagerTransactionError(`${kind} exige referenceExternalTransactionId`);
+    }
+    if (reference !== undefined && !ALLOWED_REFERENCES[kind]) {
+      throw new InvalidWagerTransactionError(`${kind} não pode referenciar outra transação`);
+    }
+    if (reference === externalTransactionId) {
+      throw new InvalidWagerTransactionError('uma transação não pode referenciar a si mesma');
+    }
+    if (kind !== WagerTransactionKind.Loss && !money.isPositive()) {
+      throw new InvalidWagerTransactionError(`o valor de ${kind} deve ser maior que zero`);
+    }
+    return WagerTransaction.pending(props);
   }
 
   static opening(props: {
@@ -145,7 +161,7 @@ export class WagerTransaction {
     createdAt: Date;
   }): WagerTransaction {
     const externalId = `opening:${props.walletId}`;
-    return WagerTransaction.newPending({
+    return WagerTransaction.pending({
       ...props,
       providerId: 'internal',
       externalTransactionId: externalId,
@@ -157,114 +173,82 @@ export class WagerTransaction {
     });
   }
 
-  static rehydrate(s: WagerTransactionState): WagerTransaction {
-    return new WagerTransaction(
-      s.id, s.providerId, s.externalTransactionId, s.idempotencyKey, s.payloadHash, s.correlationId,
-      s.walletId, s.playerId, s.roundId, s.gameId, s.kind, s.money, s.referenceExternalTransactionId,
-      s.createdAt, s.status, s.referenceTransactionId, s.failureCode, s.resultBalance,
-      s.referenceAttempts, s.nextAttemptAt, s.processedAt,
-    );
+  static rehydrate(state: WagerTransactionState): WagerTransaction {
+    return new WagerTransaction(state);
   }
 
-  private static newPending(p: CreateWagerTransactionProps): WagerTransaction {
-    return new WagerTransaction(
-      p.id, p.providerId, p.externalTransactionId, p.idempotencyKey, p.payloadHash, p.correlationId,
-      p.walletId, p.playerId, p.roundId, p.gameId, p.kind, p.money, p.referenceExternalTransactionId,
-      p.createdAt, WagerTransactionStatus.Pending, undefined, undefined, undefined, 0, undefined, undefined,
-    );
-  }
-
-  private static validateShape(p: CreateWagerTransactionProps): void {
-    const reference = p.referenceExternalTransactionId;
-    const requiresReference = p.kind === WagerTransactionKind.Refund || p.kind === WagerTransactionKind.Rollback;
-    if (requiresReference && !reference) {
-      throw new InvalidWagerTransactionError(`${p.kind} exige referenceExternalTransactionId`);
-    }
-    if (reference !== undefined && !ALLOWED_REFERENCES[p.kind]) {
-      throw new InvalidWagerTransactionError(`${p.kind} não pode referenciar outra transação`);
-    }
-    if (reference === p.externalTransactionId) {
-      throw new InvalidWagerTransactionError('uma transação não pode referenciar a si mesma');
-    }
-    if (p.kind !== WagerTransactionKind.Loss && !p.money.isPositive()) {
-      throw new InvalidWagerTransactionError(`o valor de ${p.kind} deve ser maior que zero`);
-    }
+  private static pending(props: CreateWagerTransactionProps): WagerTransaction {
+    return new WagerTransaction({
+      ...props,
+      status: WagerTransactionStatus.Pending,
+      referenceTransactionId: undefined,
+      failureCode: undefined,
+      resultBalance: undefined,
+      referenceAttempts: 0,
+      nextAttemptAt: undefined,
+      processedAt: undefined,
+    });
   }
 
   get status(): WagerTransactionStatus {
-    return this._status;
+    return this.state.status;
   }
   get referenceTransactionId(): string | undefined {
-    return this._referenceTransactionId;
+    return this.state.referenceTransactionId;
   }
   get failureCode(): FailureCode | undefined {
-    return this._failureCode;
+    return this.state.failureCode;
   }
   get resultBalance(): Money | undefined {
-    return this._resultBalance;
+    return this.state.resultBalance;
   }
   get referenceAttempts(): number {
-    return this._referenceAttempts;
+    return this.state.referenceAttempts;
   }
   get nextAttemptAt(): Date | undefined {
-    return this._nextAttemptAt;
+    return this.state.nextAttemptAt;
   }
   get processedAt(): Date | undefined {
-    return this._processedAt;
+    return this.state.processedAt;
   }
-
 
   markProcessed(referenceTransactionId: string | undefined, balance: Money, at: Date): void {
-    this.assertNotTerminal('processar');
-    this._status = WagerTransactionStatus.Processed;
-    this._referenceTransactionId = referenceTransactionId;
-    this._resultBalance = balance;
-    this._processedAt = at;
-    this._nextAttemptAt = undefined;
-  }
-
-  markPendingReference(balance: Money, at: Date, policy: ReferenceRetryPolicy): void {
-    this.assertNotTerminal('aguardar referência');
-    this._status = WagerTransactionStatus.PendingReference;
-    this._resultBalance = balance;
-    this._referenceAttempts += 1;
-    const delay = Math.min(policy.baseDelayMs * 2 ** (this._referenceAttempts - 1), policy.maxDelayMs);
-    this._nextAttemptAt = new Date(at.getTime() + delay);
+    this.finish(WagerTransactionStatus.Processed, balance, at);
+    this.state.referenceTransactionId = referenceTransactionId;
   }
 
   reject(code: FailureCode, balance: Money, at: Date): void {
-    this.assertNotTerminal('rejeitar');
-    this._status = WagerTransactionStatus.Rejected;
-    this._failureCode = code;
-    this._resultBalance = balance;
-    this._processedAt = at;
-    this._nextAttemptAt = undefined;
+    this.finish(WagerTransactionStatus.Rejected, balance, at);
+    this.state.failureCode = code;
   }
 
   fail(code: FailureCode, balance: Money, at: Date): void {
-    this.assertNotTerminal('falhar');
-    this._status = WagerTransactionStatus.Failed;
-    this._failureCode = code;
-    this._resultBalance = balance;
-    this._processedAt = at;
-    this._nextAttemptAt = undefined;
+    this.finish(WagerTransactionStatus.Failed, balance, at);
+    this.state.failureCode = code;
   }
 
+  /** Cada chamada conta uma tentativa e agenda a próxima com backoff exponencial. */
+  markPendingReference(balance: Money, at: Date, policy: ReferenceRetryPolicy): void {
+    this.assertNotTerminal();
+    const attempts = this.state.referenceAttempts + 1;
+    const delay = Math.min(policy.baseDelayMs * 2 ** (attempts - 1), policy.maxDelayMs);
+    this.state.status = WagerTransactionStatus.PendingReference;
+    this.state.resultBalance = balance;
+    this.state.referenceAttempts = attempts;
+    this.state.nextAttemptAt = new Date(at.getTime() + delay);
+  }
 
   isTerminal(): boolean {
-    return TERMINAL.has(this._status);
+    return TERMINAL.includes(this.state.status);
   }
 
   affectsBalance(): boolean {
     return this.kind !== WagerTransactionKind.Loss;
   }
 
-  requiresReference(): boolean {
-    return this.isReversal();
-  }
-
+  /** REFUND e ROLLBACK: exigem referência e só podem reverter uma vez. */
   isReversal(): boolean {
-    return this.kind === WagerTransactionKind.Refund || this.kind === WagerTransactionKind.Rollback;
+    return REVERSALS.includes(this.kind);
   }
 
   matchesPayload(payloadHash: string): boolean {
@@ -272,7 +256,7 @@ export class WagerTransaction {
   }
 
   hasExhaustedReferenceRetries(policy: ReferenceRetryPolicy): boolean {
-    return this._referenceAttempts >= policy.maxAttempts;
+    return this.state.referenceAttempts >= policy.maxAttempts;
   }
 
   /** ROLLBACK movimenta o dinheiro na direção oposta à da transação que reverte. */
@@ -295,12 +279,11 @@ export class WagerTransaction {
   }
 
   checkReference(reference: WagerTransaction | null): ReferenceCheck {
-    if (!reference) {
-      return { status: 'wait' };
-    }
-    const invalid = (failureCode: FailureCode): ReferenceCheck => ({ status: 'invalid', failureCode });
-    if (!(ALLOWED_REFERENCES[this.kind] ?? []).includes(reference.kind)) {
-      return invalid(FailureCode.ReferenceKindNotAllowed);
+    if (!reference) return { status: 'wait' };
+
+    const allowed = ALLOWED_REFERENCES[this.kind] ?? [];
+    if (!allowed.includes(reference.kind)) {
+      return { status: 'invalid', failureCode: FailureCode.ReferenceKindNotAllowed };
     }
     const sameContext =
       reference.providerId === this.providerId &&
@@ -309,13 +292,13 @@ export class WagerTransaction {
       reference.money.currency === this.money.currency &&
       reference.roundId === this.roundId;
     if (!sameContext) {
-      return invalid(FailureCode.ReferenceMismatch);
+      return { status: 'invalid', failureCode: FailureCode.ReferenceMismatch };
     }
     if (this.isReversal() && !reference.money.equals(this.money)) {
-      return invalid(FailureCode.ReferenceAmountMismatch);
+      return { status: 'invalid', failureCode: FailureCode.ReferenceAmountMismatch };
     }
     if (reference.status === WagerTransactionStatus.Rejected || reference.status === WagerTransactionStatus.Failed) {
-      return invalid(FailureCode.ReferenceNotProcessed);
+      return { status: 'invalid', failureCode: FailureCode.ReferenceNotProcessed };
     }
     if (reference.status !== WagerTransactionStatus.Processed) {
       return { status: 'wait' };
@@ -323,9 +306,17 @@ export class WagerTransaction {
     return { status: 'ready' };
   }
 
-  private assertNotTerminal(action: string): void {
+  private finish(status: WagerTransactionStatus, balance: Money, at: Date): void {
+    this.assertNotTerminal();
+    this.state.status = status;
+    this.state.resultBalance = balance;
+    this.state.processedAt = at;
+    this.state.nextAttemptAt = undefined;
+  }
+
+  private assertNotTerminal(): void {
     if (this.isTerminal()) {
-      throw new InvalidTransactionStateError(`não é possível ${action} a transação ${this.id}: o status ${this._status} é terminal`);
+      throw new InvalidTransactionStateError(`a transação ${this.id} já está no status terminal ${this.status}`);
     }
   }
 }

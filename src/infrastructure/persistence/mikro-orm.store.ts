@@ -26,7 +26,6 @@ import {
   OutboxSchema,
   type WagerTransactionRecord,
   WagerTransactionSchema,
-  type WalletRecord,
   WalletSchema,
 } from './records';
 
@@ -70,8 +69,9 @@ export class MikroOrmWageringStore implements WageringStore {
   }
 
   async updateWallet(wallet: Wallet): Promise<void> {
-    const managed = this.managed<WalletRecord>(WalletSchema.meta.className, wallet.id);
-    this.em.assign(managed, walletRecord(wallet));
+    // A wallet já foi carregada por lockWallet: o identity map devolve o mesmo registro, sem nova consulta.
+    const record = await this.em.findOneOrFail(WalletSchema, { id: wallet.id });
+    this.em.assign(record, walletRecord(wallet));
   }
 
   async findTransactionById(id: string): Promise<WagerTransaction | null> {
@@ -154,13 +154,5 @@ export class MikroOrmWageringStore implements WageringStore {
     for (const event of events) {
       this.em.persist(this.em.create(OutboxSchema, outboxRecord(OutboxMessage.enqueue(event))));
     }
-  }
-
-  private managed<T extends object>(entityName: string, id: string): T {
-    const entity = this.em.getUnitOfWork().getById<T>(entityName, id as never);
-    if (!entity) {
-      throw new Error(`${entityName} ${id} precisa ser carregado nesta unidade de trabalho antes de ser atualizado`);
-    }
-    return entity;
   }
 }

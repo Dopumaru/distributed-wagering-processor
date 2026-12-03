@@ -74,10 +74,7 @@ export class WageringService {
             throw new NotFoundError(`wallet ${command.walletId} não encontrada`);
           }
 
-          const existing =
-            (await store.findTransactionByIdempotencyKey(idempotencyKey)) ??
-            (await store.findTransactionByExternalId(command.providerId, command.externalTransactionId));
-
+          const existing = await findExisting(store, command);
           let result: WagerResult;
           if (existing) {
             if (existing.idempotencyKey !== idempotencyKey || !existing.matchesPayload(hash)) {
@@ -144,22 +141,15 @@ export class WageringService {
   }
 
   /**
-   * Registra uma falha permanente de infraestrutura (FAILED, terminal e auditável) depois que o consumidor desistiu.
-   * Melhor esforço: não faz nada se a wallet não existir ou se a transação já estiver registrada.
+   * Grava a transação como FAILED (terminal e auditável) quando o consumidor desiste após as tentativas.
+   * Se a mensagem for reprocessada depois, a idempotency key devolve esse mesmo FAILED.
    */
-  async recordFailure(command: SubmitWagerCommand, ctx: WagerContext): Promise<WagerTransaction | null> {
-    const { idempotencyKey } = command;
-    const { hash, build } = prepare(command, ctx);
-    return this.uow.run(async (store) => {
+  async recordFailure(command: SubmitWagerCommand, ctx: WagerContext): Promise<void> {
+    const { build } = prepare(command, ctx);
+    await this.uow.run(async (store) => {
       const now = new Date();
-      const inbox = ctx.inbox && InboxMessage.receive({ ...ctx.inbox, payloadHash: hash, receivedAt: now });
-      if (inbox && !(await store.claimInbox(inbox))) return null;
       const wallet = await store.lockWallet(command.walletId);
-      if (!wallet) return null;
-      const existing =
-        (await store.findTransactionByIdempotencyKey(idempotencyKey)) ??
-        (await store.findTransactionByExternalId(command.providerId, command.externalTransactionId));
-      if (existing) return existing;
+      if (!wallet || (await findExisting(store, command))) return;
 
       const tx = build(now);
       tx.fail(FailureCode.ProcessingFailed, wallet.balance, now);
@@ -167,11 +157,6 @@ export class WageringService {
       await store.enqueueEvents([
         WagerTransactionFailed.from(tx, { correlationId: tx.correlationId, causationId: ctx.causationId, occurredAt: now }),
       ]);
-      if (inbox) {
-        inbox.markProcessed(now);
-        await store.markInboxProcessed(inbox);
-      }
-      return tx;
     });
   }
 
@@ -251,6 +236,14 @@ export class WageringService {
       this.metrics.retries.inc({ reason: 'concurrency_conflict' });
     });
   }
+}
+
+/** A mesma operação pode chegar pela key ou pelo id do provedor; as duas são únicas no banco. */
+async function findExisting(store: WageringStore, command: SubmitWagerCommand): Promise<WagerTransaction | null> {
+  return (
+    (await store.findTransactionByIdempotencyKey(command.idempotencyKey)) ??
+    (await store.findTransactionByExternalId(command.providerId, command.externalTransactionId))
+  );
 }
 
 function prepare(command: SubmitWagerCommand, ctx: WagerContext) {
